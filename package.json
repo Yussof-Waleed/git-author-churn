@@ -1,0 +1,30 @@
+{
+	"name": "git-author-churn",
+	"version": "0.1.0",
+	"description": "Git author churn report for any repository: insertions, deletions, test vs application code, and concentration. HTML, Markdown, JSON, or text.",
+	"keywords": [
+		"git",
+		"author",
+		"churn",
+		"code-churn",
+		"numstat",
+		"contributions",
+		"git-log",
+		"insertions",
+		"deletions"
+	],
+	"license": "MIT",
+	"type": "module",
+	"bin": {
+		"git-author-churn": "./author-churn-report.ts"
+	},
+	"files": ["author-churn-report.ts", "README.md", "LICENSE"],
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Yussof-Waleed/git-author-churn.git"
+	},
+	"bugs": {
+		"url": "https://github.com/Yussof-Waleed/git-author-churn/issues"
+	},
+	"homepage": "https://github.com/Yussof-Waleed/git-author-churn#readme"
+}
