@@ -1,6 +1,6 @@
 {
 	"name": "git-author-churn",
-	"version": "0.1.1",
+	"version": "0.2.0",
 	"description": "Author churn for any git repository: insertions, deletions, test share, and concentration. Not git blame.",
 	"keywords": [
 		"git",

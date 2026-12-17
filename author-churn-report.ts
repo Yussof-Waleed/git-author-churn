@@ -16,7 +16,8 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { readSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, readSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 type LineStats = {
 	commits: Set<string>
@@ -24,7 +25,11 @@ type LineStats = {
 	deletions: number
 }
 
-type SliceKey = 'all' | 'app' | 'tests'
+type SliceKey = 'all' | 'app' | 'tests' | 'generated'
+
+type Motion = 'thrash' | 'growth' | 'shrink'
+
+type Period = 'current' | 'previous' | 'out'
 
 type FileMode = 'default' | 'all' | 'code'
 
@@ -49,6 +54,7 @@ type AuthorStats = {
 	all: LineStats
 	app: LineStats
 	tests: LineStats
+	generated: LineStats
 }
 
 type CommitCursor = {
@@ -57,6 +63,7 @@ type CommitCursor = {
 	email: string
 	month: string
 	inRange: boolean
+	period: Period
 	nameRecorded: boolean
 }
 
@@ -68,6 +75,16 @@ type Options = {
 	format: OutputFormat
 	out: string | undefined
 	filter: FileFilter
+	baseline: string | undefined
+	protectedPaths: string[]
+	note: boolean
+	base: string | undefined
+	pr: string | undefined
+	repos: string | undefined
+	githubOrg: string | undefined
+	digest: boolean
+	slackWebhook: string | undefined
+	emailTo: string | undefined
 }
 
 type ChurnBucket = {
@@ -75,11 +92,32 @@ type ChurnBucket = {
 	deletions: number
 }
 
+type PathAuthor = {
+	email: string
+	name: string
+	insertions: number
+	deletions: number
+}
+
+type PathBucket = {
+	insertions: number
+	deletions: number
+	root: string
+	relativePath: string
+	authors: Map<string, PathAuthor>
+}
+
 type Collected = {
 	authors: AuthorStats[]
+	previousAuthors: AuthorStats[]
 	directories: Map<string, ChurnBucket>
+	previousDirectories: Map<string, ChurnBucket>
 	languages: Map<string, ChurnBucket>
 	months: Map<string, ChurnBucket>
+	files: Map<string, PathBucket>
+	modules: Map<string, PathBucket>
+	previousSince: string | null
+	previousUntil: string | null
 }
 
 type AuthorRow = {
@@ -166,7 +204,82 @@ type ReportModel = {
 	languages: BucketRow[]
 	months: MonthRow[]
 	slices: Record<SliceKey, SliceModel>
+	generatedChurnShare: number
+	humanConcentration: ReportModel['concentration']
+	hotFiles: HotPathRow[]
+	hotModules: HotPathRow[]
+	protectedFindings: HotPathRow[]
+	teams: TeamRow[]
+	previous: PreviousModel | null
+	missingRepos: string[]
 	me?: MeModel
+}
+
+type HotPathRow = {
+	name: string
+	insertions: number
+	deletions: number
+	net: number
+	churnShare: number
+	motion: Motion
+	authorsForEighty: number
+	recentName: string
+	recentEmail: string
+	survivingOwner: string | null
+}
+
+type TeamRow = {
+	name: string
+	authors: number
+	commits: number
+	insertions: number
+	deletions: number
+	net: number
+	churnShare: number
+	slices: Record<SliceKey, number>
+}
+
+type ShareChange = {
+	name: string
+	email: string
+	rank: number | null
+	previousRank: number | null
+	churnShare: number
+	previousChurnShare: number
+	delta: number
+}
+
+type PreviousModel = {
+	since: string
+	until: string
+	topAuthorShare: number
+	topAuthorShareDelta: number
+	authors: ShareChange[]
+	directories: Array<{
+		name: string
+		rank: number | null
+		previousRank: number | null
+		churnShare: number
+		previousChurnShare: number
+		delta: number
+	}>
+	slices: Record<
+		SliceKey,
+		{
+			churnShare: number
+			previousChurnShare: number
+			shareDelta: number
+			topAuthorShare: number
+			previousTopAuthorShare: number
+			delta: number
+		}
+	>
+}
+
+type RepoConfig = {
+	teams: Map<string, string[]>
+	bots: Set<string>
+	generated: string[]
 }
 
 const CODE_EXTENSIONS = new Set([
@@ -213,8 +326,9 @@ const SLICE_TITLES: Record<SliceKey, string> = {
 	all: 'All files (tests included)',
 	app: 'Without tests',
 	tests: 'Tests only',
+	generated: 'Bots and generated',
 }
-const SLICE_KEYS = ['all', 'app', 'tests'] as const
+const SLICE_KEYS = ['all', 'app', 'tests', 'generated'] as const
 const MENU_CHOICES: MenuChoice[] = [
 	{ label: 'Markdown (.md .mdx .mdc)', suffixes: ['.md', '.mdx', '.mdc'] },
 	{ label: 'JSON (.json)', suffixes: ['.json'] },
@@ -260,27 +374,34 @@ const GLOSSARY: Array<{ term: string; meaning: string }> = [
 		term: 'Language',
 		meaning: 'The file extension after rename paths like old => new are normalized to the new path.',
 	},
+	{
+		term: 'Previous period',
+		meaning: 'The same length of time immediately before the window. Absent when the window starts at the first commit.',
+	},
+	{
+		term: 'Hot path',
+		meaning: 'A file or module ranked by churn in the window. A module is the first two path segments.',
+	},
+	{
+		term: 'Thrash / growth / shrink',
+		meaning:
+			'Thrash is churn with near-zero net. Growth is a positive net. Shrink is a negative net. Near-zero means the net is at most 20% of churn.',
+	},
+	{
+		term: 'Surviving owner',
+		meaning: 'The author blamed for the most lines that still exist on a hot file. Recent churn authors can be different people.',
+	},
 ]
 
 let reportLines: string[] = []
 let captureReport = false
 
 const options = parseOptions(process.argv.slice(2))
-const root = repoRoot()
-const sinceMs = options.since === undefined ? undefined : startOfDay(options.since)
-const untilMs = options.until === undefined ? Date.now() : endOfDay(options.until)
+const outcome = execute(options)
 
-if (sinceMs !== undefined && sinceMs > untilMs) {
-	process.stderr.write('--since must be on or before --until\n')
-	process.exit(1)
-}
-
-const collected = collect(options, root, sinceMs, untilMs)
-const report = buildReport(collected, options, root, untilMs)
-const rendered = renderReport(report, options.format)
-
-if (options.out === undefined) process.stdout.write(rendered)
-else writeFileSync(options.out, rendered)
+if (options.out === undefined) process.stdout.write(outcome.text)
+else writeFileSync(options.out, outcome.text)
+if (outcome.exitCode !== 0) process.exit(outcome.exitCode)
 
 function parseOptions(argv: string[]): Options {
 	let since: string | undefined
@@ -294,6 +415,16 @@ function parseOptions(argv: string[]): Options {
 	let me: string | undefined
 	let customList: string | undefined
 	let customMenu = false
+	let baseline: string | undefined
+	const protectedPaths: string[] = []
+	let note = false
+	let base: string | undefined
+	let pr: string | undefined
+	let repos: string | undefined
+	let githubOrg: string | undefined
+	let digest = false
+	let slackWebhook: string | undefined
+	let emailTo: string | undefined
 
 	for (let index = 0; index < argv.length; index += 1) {
 		const arg = argv[index] ?? ''
@@ -382,6 +513,86 @@ function parseOptions(argv: string[]): Options {
 			me = arg.slice('--me='.length)
 			continue
 		}
+		if (arg === '--baseline') {
+			baseline = requireValue(argv, index, '--baseline')
+			index += 1
+			continue
+		}
+		if (arg.startsWith('--baseline=')) {
+			baseline = arg.slice('--baseline='.length)
+			continue
+		}
+		if (arg === '--protected') {
+			protectedPaths.push(requireValue(argv, index, '--protected'))
+			index += 1
+			continue
+		}
+		if (arg.startsWith('--protected=')) {
+			protectedPaths.push(arg.slice('--protected='.length))
+			continue
+		}
+		if (arg === '--note') {
+			note = true
+			continue
+		}
+		if (arg === '--base') {
+			base = requireValue(argv, index, '--base')
+			index += 1
+			continue
+		}
+		if (arg.startsWith('--base=')) {
+			base = arg.slice('--base='.length)
+			continue
+		}
+		if (arg === '--pr') {
+			pr = requireValue(argv, index, '--pr')
+			index += 1
+			continue
+		}
+		if (arg.startsWith('--pr=')) {
+			pr = arg.slice('--pr='.length)
+			continue
+		}
+		if (arg === '--repos') {
+			repos = requireValue(argv, index, '--repos')
+			index += 1
+			continue
+		}
+		if (arg.startsWith('--repos=')) {
+			repos = arg.slice('--repos='.length)
+			continue
+		}
+		if (arg === '--github-org') {
+			githubOrg = requireValue(argv, index, '--github-org')
+			index += 1
+			continue
+		}
+		if (arg.startsWith('--github-org=')) {
+			githubOrg = arg.slice('--github-org='.length)
+			continue
+		}
+		if (arg === '--digest') {
+			digest = true
+			continue
+		}
+		if (arg === '--slack-webhook') {
+			slackWebhook = requireValue(argv, index, '--slack-webhook')
+			index += 1
+			continue
+		}
+		if (arg.startsWith('--slack-webhook=')) {
+			slackWebhook = arg.slice('--slack-webhook='.length)
+			continue
+		}
+		if (arg === '--email-to') {
+			emailTo = requireValue(argv, index, '--email-to')
+			index += 1
+			continue
+		}
+		if (arg.startsWith('--email-to=')) {
+			emailTo = arg.slice('--email-to='.length)
+			continue
+		}
 		process.stderr.write(`Unknown argument: ${arg}\n`)
 		printHelp()
 		process.exit(1)
@@ -423,6 +634,16 @@ function parseOptions(argv: string[]): Options {
 		format: resolvedFormat,
 		out,
 		filter,
+		baseline,
+		protectedPaths,
+		note,
+		base,
+		pr,
+		repos,
+		githubOrg,
+		digest,
+		slackWebhook,
+		emailTo,
 	}
 }
 
@@ -599,6 +820,16 @@ function printHelp(): void {
 	writeLine('  --format <kind>        txt, md, html, or json (default: txt)')
 	writeLine('  --out <path>           Write the report to a file')
 	writeLine('  --json                 Shortcut for --format json')
+	writeLine('  --baseline <file>      Exit 1 when concentration or ownership breaks against this JSON report')
+	writeLine('  --protected <path>     Fail the baseline when this path is a single owner. Repeatable')
+	writeLine('  --note                 Print a pull request note for the current branch')
+	writeLine('  --base <ref>           Base ref for --note (default: origin/HEAD, else main or master)')
+	writeLine('  --pr <number>          Post the note with gh')
+	writeLine('  --repos <dir>          Combine every git checkout directly inside this directory')
+	writeLine('  --github-org <name>    Combine cloned repos from this GitHub org. Does not clone')
+	writeLine('  --digest               Short compare, five hottest paths, and ownership changes')
+	writeLine('  --slack-webhook <url>  Post the digest to Slack')
+	writeLine('  --email-to <address>   Send the digest with sendmail')
 	writeLine('  --help                 Show this help')
 }
 
@@ -637,25 +868,47 @@ function shiftDate(isoDate: string, days: number): string {
 	return formatUtcYmd(date)
 }
 
-function collect(reportOptions: Options, rootPath: string, fromMs: number | undefined, toMs: number): Collected {
-	const log = readGitLog(reportOptions, rootPath)
+function collect(
+	reportOptions: Options,
+	rootPath: string,
+	fromMs: number | undefined,
+	toMs: number,
+	previousFrom: number | undefined,
+	previousTo: number | undefined,
+	config: RepoConfig,
+	pathPrefix: string
+): Collected {
+	const log = readGitLog(reportOptions, rootPath, previousFrom)
 	const byEmail = new Map<string, AuthorStats>()
+	const previousByEmail = new Map<string, AuthorStats>()
 	const directories = new Map<string, ChurnBucket>()
+	const previousDirectories = new Map<string, ChurnBucket>()
 	const languages = new Map<string, ChurnBucket>()
 	const months = new Map<string, ChurnBucket>()
+	const files = new Map<string, PathBucket>()
+	const modules = new Map<string, PathBucket>()
 	let current: CommitCursor | undefined
 
 	for (const line of log.split('\n')) {
 		if (line.startsWith('COMMIT\t')) {
-			current = parseCommit(line, fromMs, toMs)
+			current = parseCommit(line, fromMs, toMs, previousFrom, previousTo)
 			continue
 		}
-		if (current === undefined || !current.inRange || line.length === 0) continue
+		if (current === undefined || current.period === 'out' || line.length === 0) continue
 		addNumstatLine(
-			byEmail,
-			directories,
-			languages,
-			months,
+			{
+				byEmail,
+				previousByEmail,
+				directories,
+				previousDirectories,
+				languages,
+				months,
+				files,
+				modules,
+				config,
+				rootPath,
+				pathPrefix,
+			},
 			current,
 			line,
 			reportOptions.fileMode,
@@ -665,13 +918,19 @@ function collect(reportOptions: Options, rootPath: string, fromMs: number | unde
 
 	return {
 		authors: [...byEmail.values()],
+		previousAuthors: [...previousByEmail.values()],
 		directories,
+		previousDirectories,
 		languages,
 		months,
+		files,
+		modules,
+		previousSince: previousFrom === undefined ? null : formatInstant(previousFrom),
+		previousUntil: previousTo === undefined ? null : formatInstant(previousTo),
 	}
 }
 
-function readGitLog(reportOptions: Options, rootPath: string): string {
+function readGitLog(reportOptions: Options, rootPath: string, previousFrom: number | undefined): string {
 	const args = [
 		'-C',
 		rootPath,
@@ -681,7 +940,8 @@ function readGitLog(reportOptions: Options, rootPath: string): string {
 		'--pretty=format:COMMIT%x09%H%x09%an%x09%ae%x09%aI',
 		'--numstat',
 	]
-	if (reportOptions.since !== undefined) args.push(`--since=${shiftDate(reportOptions.since, -2)}`)
+	const since = previousFrom === undefined ? reportOptions.since : formatInstant(previousFrom).slice(0, 10)
+	if (since !== undefined) args.push(`--since=${shiftDate(since, -2)}`)
 	if (reportOptions.until !== undefined) args.push(`--until=${shiftDate(reportOptions.until, 2)}`)
 
 	const result = spawnSync('git', args, {
@@ -695,30 +955,68 @@ function readGitLog(reportOptions: Options, rootPath: string): string {
 	return result.stdout
 }
 
-function parseCommit(line: string, fromMs: number | undefined, toMs: number): CommitCursor {
+function parseCommit(
+	line: string,
+	fromMs: number | undefined,
+	toMs: number,
+	previousFrom: number | undefined,
+	previousTo: number | undefined
+): CommitCursor {
 	const parts = line.split('\t')
 	const hash = parts[1] ?? ''
 	const authoredAtRaw = parts.at(-1) ?? ''
 	const email = (parts.at(-2) ?? '').toLowerCase()
 	const name = parts.slice(2, -2).join('\t').trim() || email || '(unknown)'
 	const authoredAt = Date.parse(authoredAtRaw)
-	const inRange = !Number.isNaN(authoredAt) && (fromMs === undefined || authoredAt >= fromMs) && authoredAt <= toMs
+	const period = classifyPeriod(authoredAt, fromMs, toMs, previousFrom, previousTo)
 
 	return {
 		hash,
 		name,
 		email: email || '(none)',
-		month: inRange ? monthKey(authoredAt) : '',
-		inRange,
+		month: period === 'current' ? monthKey(authoredAt) : '',
+		inRange: period !== 'out',
+		period,
 		nameRecorded: false,
 	}
 }
 
+function classifyPeriod(
+	authoredAt: number,
+	fromMs: number | undefined,
+	toMs: number,
+	previousFrom: number | undefined,
+	previousTo: number | undefined
+): Period {
+	if (Number.isNaN(authoredAt)) return 'out'
+	if ((fromMs === undefined || authoredAt >= fromMs) && authoredAt <= toMs) return 'current'
+	if (
+		previousFrom !== undefined &&
+		previousTo !== undefined &&
+		authoredAt >= previousFrom &&
+		authoredAt <= previousTo
+	) {
+		return 'previous'
+	}
+	return 'out'
+}
+
+type ScanContext = {
+	byEmail: Map<string, AuthorStats>
+	previousByEmail: Map<string, AuthorStats>
+	directories: Map<string, ChurnBucket>
+	previousDirectories: Map<string, ChurnBucket>
+	languages: Map<string, ChurnBucket>
+	months: Map<string, ChurnBucket>
+	files: Map<string, PathBucket>
+	modules: Map<string, PathBucket>
+	config: RepoConfig
+	rootPath: string
+	pathPrefix: string
+}
+
 function addNumstatLine(
-	byEmail: Map<string, AuthorStats>,
-	directories: Map<string, ChurnBucket>,
-	languages: Map<string, ChurnBucket>,
-	months: Map<string, ChurnBucket>,
+	scan: ScanContext,
 	current: CommitCursor,
 	line: string,
 	fileMode: FileMode,
@@ -736,13 +1034,38 @@ function addNumstatLine(
 	const filePath = normalizeGitPath(pathParts.join('\t'))
 	if (includePath(filePath, fileMode, filter) === false) return
 
-	const author = authorFor(byEmail, current)
+	if (current.period === 'previous') {
+		const author = authorFor(scan.previousByEmail, current)
+		const testFile = isTestPath(filePath)
+		addLines(author.all, current.hash, insertions, deletions)
+		addLines(testFile ? author.tests : author.app, current.hash, insertions, deletions)
+		if (isBotEmail(current.email, scan.config.bots) || isGeneratedPath(filePath, scan.config.generated)) {
+			addLines(author.generated, current.hash, insertions, deletions)
+		}
+		addBucket(scan.previousDirectories, `${scan.pathPrefix}${directoryOf(filePath)}`, insertions, deletions)
+		return
+	}
+
+	const author = authorFor(scan.byEmail, current)
 	const testFile = isTestPath(filePath)
+	const generatedLine = isBotEmail(current.email, scan.config.bots) || isGeneratedPath(filePath, scan.config.generated)
 	addLines(author.all, current.hash, insertions, deletions)
 	addLines(testFile ? author.tests : author.app, current.hash, insertions, deletions)
-	addBucket(directories, directoryOf(filePath), insertions, deletions)
-	addBucket(languages, extensionOf(filePath), insertions, deletions)
-	addBucket(months, current.month, insertions, deletions)
+	if (generatedLine) addLines(author.generated, current.hash, insertions, deletions)
+	const displayPath = `${scan.pathPrefix}${filePath}`
+	addBucket(scan.directories, `${scan.pathPrefix}${directoryOf(filePath)}`, insertions, deletions)
+	addBucket(scan.languages, extensionOf(filePath), insertions, deletions)
+	addBucket(scan.months, current.month, insertions, deletions)
+	addPath(scan.files, displayPath, scan.rootPath, filePath, current, insertions, deletions)
+	addPath(
+		scan.modules,
+		`${scan.pathPrefix}${moduleOf(filePath)}`,
+		scan.rootPath,
+		moduleOf(filePath),
+		current,
+		insertions,
+		deletions
+	)
 }
 
 function authorFor(byEmail: Map<string, AuthorStats>, current: CommitCursor): AuthorStats {
@@ -753,6 +1076,7 @@ function authorFor(byEmail: Map<string, AuthorStats>, current: CommitCursor): Au
 		all: emptyStats(),
 		app: emptyStats(),
 		tests: emptyStats(),
+		generated: emptyStats(),
 	}
 	if (existing === undefined) byEmail.set(current.email, author)
 	if (!current.nameRecorded) {
@@ -867,15 +1191,28 @@ function extensionOf(filePath: string): string {
 	return base.slice(dot).toLowerCase()
 }
 
-function buildReport(collected: Collected, reportOptions: Options, rootPath: string, toMs: number): ReportModel {
+function buildReport(
+	collected: Collected,
+	reportOptions: Options,
+	rootPath: string,
+	toMs: number,
+	config: RepoConfig
+): ReportModel {
+	const humans = collected.authors.filter((author) => isBotEmail(author.email, config.bots) === false)
 	const teamAll = sumSlice(collected.authors, 'all')
 	const teamTests = sumSlice(collected.authors, 'tests')
+	const teamGenerated = sumSlice(collected.authors, 'generated')
 	const allChurn = absoluteChurn(teamAll)
+	const humanAll = sumSlice(humans, 'all')
+	const humanChurn = absoluteChurn(humanAll)
 	const slices = {
 		all: sliceModel(collected.authors, 'all', reportOptions.me),
 		app: sliceModel(collected.authors, 'app', reportOptions.me),
 		tests: sliceModel(collected.authors, 'tests', reportOptions.me),
+		generated: sliceModel(collected.authors, 'generated', reportOptions.me),
 	}
+	const hotFiles = hotRows(collected.files, allChurn, true)
+	const hotModules = hotRows(collected.modules, allChurn, false)
 	const report: ReportModel = {
 		repo: baseName(rootPath),
 		root: rootPath,
@@ -889,24 +1226,37 @@ function buildReport(collected: Collected, reportOptions: Options, rootPath: str
 		deletions: teamAll.deletions,
 		net: teamAll.insertions - teamAll.deletions,
 		testChurnShare: percentNumber(absoluteChurn(teamTests), allChurn),
-		concentration: {
-			topAuthorShare: topShare(collected.authors, 1, allChurn),
-			top3Share: topShare(collected.authors, 3, allChurn),
-			authorsForHalf: authorsToCover(collected.authors, 0.5, allChurn),
-			authorsForEighty: authorsToCover(collected.authors, 0.8, allChurn),
-		},
+		concentration: concentrationOf(collected.authors, allChurn),
+		generatedChurnShare: percentNumber(absoluteChurn(teamGenerated), allChurn),
+		humanConcentration: concentrationOf(humans, humanChurn),
 		topAuthors: {
 			all: slices.all.authors.slice(0, 5),
 			app: slices.app.authors.slice(0, 5),
 			tests: slices.tests.authors.slice(0, 5),
+			generated: slices.generated.authors.slice(0, 5),
 		},
 		directories: bucketRows(collected.directories, allChurn).slice(0, 8),
 		languages: bucketRows(collected.languages, allChurn),
 		months: monthRows(collected.months),
 		slices,
+		hotFiles,
+		hotModules,
+		protectedFindings: protectedFindings(collected, reportOptions.protectedPaths, allChurn),
+		teams: teamRows(collected.authors, config.teams, config.bots, allChurn),
+		previous: previousModel(collected, config.bots),
+		missingRepos: [],
 	}
 	if (reportOptions.me !== undefined) report.me = meModel(collected.authors, reportOptions.me)
 	return report
+}
+
+function concentrationOf(authorList: AuthorStats[], totalChurn: number): ReportModel['concentration'] {
+	return {
+		topAuthorShare: topShare(authorList, 1, totalChurn),
+		top3Share: topShare(authorList, 3, totalChurn),
+		authorsForHalf: authorsToCover(authorList, 0.5, totalChurn),
+		authorsForEighty: authorsToCover(authorList, 0.8, totalChurn),
+	}
 }
 
 function sliceModel(authorList: AuthorStats[], slice: SliceKey, me: string | undefined): SliceModel {
@@ -1009,6 +1359,13 @@ function topShare(authorList: AuthorStats[], count: number, totalChurn: number):
 	return percentNumber(churn, totalChurn)
 }
 
+function topSliceShare(authorList: AuthorStats[], slice: SliceKey): number {
+	const total = absoluteChurn(sumSlice(authorList, slice))
+	const first = ranked(authorList, slice)[0]
+	if (first === undefined) return 0
+	return percentNumber(absoluteChurn(first[slice]), total)
+}
+
 function authorsToCover(authorList: AuthorStats[], fraction: number, totalChurn: number): number {
 	if (totalChurn === 0) return 0
 	let covered = 0
@@ -1026,6 +1383,65 @@ function renderReport(report: ReportModel, format: OutputFormat): string {
 	if (format === 'md') return renderMd(report)
 	if (format === 'html') return renderHtml(report)
 	return renderTxt(report)
+}
+
+function execute(reportOptions: Options): { text: string; exitCode: number } {
+	const untilMs = reportOptions.until === undefined ? Date.now() : endOfDay(reportOptions.until)
+	const sinceMs = reportOptions.since === undefined ? undefined : startOfDay(reportOptions.since)
+	if (sinceMs !== undefined && sinceMs > untilMs) {
+		process.stderr.write('--since must be on or before --until\n')
+		process.exit(1)
+	}
+	const roots = resolveRoots(reportOptions)
+	if (roots.present.length === 0) {
+		process.stderr.write('No git repositories to report.\n')
+		if (roots.missing.length > 0) process.stderr.write(`Not cloned: ${roots.missing.join(', ')}\n`)
+		process.exit(1)
+	}
+	const previous = previousBounds(reportOptions.since, sinceMs, untilMs)
+	const parts = roots.present.map((rootPath) => {
+		const config = loadConfig(rootPath)
+		const prefix = roots.present.length === 1 ? '' : `${baseName(rootPath)}/`
+		return collect(
+			reportOptions,
+			rootPath,
+			sinceMs,
+			untilMs,
+			previous?.from,
+			previous?.to,
+			config,
+			prefix
+		)
+	})
+	const collected = parts.length === 1 ? parts[0] : mergeCollected(parts)
+	if (collected === undefined) {
+		process.stderr.write('No git repositories to report.\n')
+		process.exit(1)
+	}
+	const config = mergeConfigs(roots.present)
+	const report = buildReport(collected, reportOptions, roots.present[0] ?? '.', untilMs, config)
+	if (roots.present.length > 1) report.repo = reportOptions.githubOrg ?? baseName(reportOptions.repos ?? report.repo)
+	report.missingRepos = roots.missing
+	const gate = reportOptions.baseline === undefined ? [] : baselineFailures(report, reportOptions)
+	for (const reason of gate) process.stderr.write(`${reason}\n`)
+	let text = reportOptions.digest ? renderDigest(report) : renderReport(report, reportOptions.format)
+	if (reportOptions.note) {
+		const noteRoot = roots.present[0] ?? '.'
+		const note = pullRequestNote(
+			reportOptions,
+			noteRoot,
+			collected,
+			roots.present.length === 1 ? '' : `${baseName(noteRoot)}/`
+		)
+		if (reportOptions.pr !== undefined) postPullRequestNote(noteRoot, reportOptions.pr, note)
+		const withReport = reportOptions.digest || reportOptions.format === 'txt' || reportOptions.format === 'md'
+		if (withReport) text = `${note}\n${text}`
+		else process.stderr.write(`${note}\n`)
+	}
+	const digest = renderDigest(report)
+	if (reportOptions.slackWebhook !== undefined) postSlack(reportOptions.slackWebhook, digest)
+	if (reportOptions.emailTo !== undefined) sendDigest(reportOptions.emailTo, digest)
+	return { text, exitCode: gate.length === 0 ? 0 : 1 }
 }
 
 function renderTxt(report: ReportModel): string {
@@ -1075,7 +1491,14 @@ function renderMd(report: ReportModel): string {
 		`- Lines: +${formatCount(report.insertions)} / -${formatCount(report.deletions)} (net ${formatSigned(report.net)})`
 	)
 	lines.push(`- Tests are ${formatShare(report.testChurnShare)} of absolute churn.`)
-	lines.push(`- ${concentrationSentence(report)}`, '')
+	lines.push(`- Bots and generated paths are ${formatShare(report.generatedChurnShare)} of absolute churn.`)
+	lines.push(`- ${concentrationSentence(report)}`)
+	lines.push(`- Humans only: ${humanConcentrationSentence(report)}`, '')
+	lines.push(...markdownPrevious(report))
+	lines.push('## Hot files', '', markdownHot(report.hotFiles), '')
+	lines.push('## Hot modules', '', markdownHot(report.hotModules), '')
+	if (report.teams.length > 0) lines.push('## Teams', '', markdownTeams(report.teams), '')
+	if (report.missingRepos.length > 0) lines.push(`Not cloned: ${report.missingRepos.join(', ')}`, '')
 	lines.push(...meLines(report).map((line) => (line.length === 0 ? '' : line)))
 	if (report.me !== undefined) lines.push('')
 	for (const slice of SLICE_KEYS) {
@@ -1100,10 +1523,16 @@ body { margin: 0; background: #f6f3ee; color: #1c1917; font: 16px/1.5 Georgia, "
 .eyebrow { margin: 0; letter-spacing: 0.14em; text-transform: uppercase; font-size: 0.75rem; color: #d6c4a3; }
 .banner h1 { margin: 0.3rem 0 0.4rem; font-size: 2.1rem; line-height: 1.15; }
 .banner p { margin: 0.15rem 0; }
-.path, .window { color: #d9d3c7; }
-.wrap { max-width: 980px; margin: -1.6rem auto 3rem; padding: 0 1.25rem; }
-.card { background: #fffdfb; border: 1px solid #e6e0d6; border-radius: 14px; padding: 1.15rem 1.2rem 0.6rem; margin: 0 0 1rem; box-shadow: 0 8px 24px rgba(36, 48, 40, 0.05); }
+.path, .window { color: #d9d3c7; overflow-wrap: anywhere; }
+.wrap { max-width: 1120px; margin: -1.6rem auto 3rem; padding: 0 1.25rem; }
+.contents { position: sticky; top: 0.6rem; z-index: 4; display: flex; flex-wrap: wrap; gap: 0.35rem 0.85rem; margin: 0 0 1rem; padding: 0.7rem 0.9rem; background: #fffdfb; border: 1px solid #e6e0d6; border-radius: 14px; }
+.contents a { color: #243028; font-family: "Avenir Next", "Segoe UI", sans-serif; font-size: 0.78rem; letter-spacing: 0.04em; text-transform: uppercase; text-decoration: none; }
+.card { background: #fffdfb; border: 1px solid #e6e0d6; border-radius: 14px; padding: 1.15rem 1.2rem 0.6rem; margin: 0 0 1rem; box-shadow: 0 8px 24px rgba(36, 48, 40, 0.05); min-width: 0; }
 h2 { margin: 0 0 0.8rem; font-size: 1.15rem; }
+h3 { margin: 1.1rem 0 0.35rem; font-size: 0.95rem; }
+details.card > summary { cursor: pointer; margin: 0 0 0.8rem; font-family: "Avenir Next", "Segoe UI", sans-serif; font-size: 1.15rem; }
+details.card:not([open]) > summary { margin-bottom: 0.2rem; }
+.empty { margin: 0.2rem 0 0.8rem; color: #3f3a34; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.75rem; }
 .stat { background: #faf7f2; border-radius: 12px; padding: 0.8rem 0.9rem 0.7rem; }
 .stat span { display: block; font-size: 0.72rem; letter-spacing: 0.06em; text-transform: uppercase; color: #57534e; }
@@ -1111,13 +1540,22 @@ h2 { margin: 0 0 0.8rem; font-size: 1.15rem; }
 .plus strong, strong.plus, td.plus { color: #1f6b45; }
 .minus strong, strong.minus, td.minus { color: #9a3412; }
 .note { color: #3f3a34; }
+.table-block { min-width: 0; }
+.table-scroll { overflow-x: auto; max-width: 100%; margin: 0.4rem 0 0.8rem; }
+.table-scroll table { width: max-content; min-width: 100%; margin: 0; border-collapse: separate; border-spacing: 0; }
 table { width: 100%; border-collapse: collapse; margin: 0.4rem 0 0.8rem; }
-th, td { padding: 0.45rem 0.55rem; border-bottom: 1px solid #efe8dc; text-align: right; font-variant-numeric: tabular-nums; }
-th.name, td.name { text-align: left; }
+th, td { padding: 0.45rem 0.55rem; border-bottom: 1px solid #efe8dc; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+th.name, td.name { text-align: left; white-space: normal; overflow-wrap: anywhere; max-width: min(22rem, 70vw); }
 th { background: #efe8dc; color: #3f3a34; font-size: 0.78rem; letter-spacing: 0.03em; }
+.table-scroll th:first-child, .table-scroll td:first-child { position: sticky; left: 0; z-index: 1; box-shadow: 8px 0 8px -8px rgba(36, 48, 40, 0.28); }
+.table-scroll td:first-child { background: #fffdfb; }
+.table-scroll th:first-child { background: #efe8dc; z-index: 2; }
 tbody tr:hover { background: #faf6f0; }
+.table-scroll tbody tr:hover td:first-child { background: #faf6f0; }
 tr.you { background: #f3ead6; }
 tr.you:hover { background: #efe2c8; }
+.table-scroll tr.you td:first-child { background: #f3ead6; }
+.table-scroll tr.you:hover td:first-child { background: #efe2c8; }
 .glossary { display: grid; gap: 0.9rem; }
 .glossary article { margin: 0; }
 .glossary h3 { margin: 0; font-size: 0.95rem; color: #243028; }
@@ -1140,8 +1578,8 @@ ol { margin: 0.2rem 0 0.8rem; padding-left: 1.2rem; }
 .split-bar .tests { background: #c4a574; }
 .split p { margin: 0.35rem 0 0; color: #3f3a34; }
 .table-tools { display: flex; flex-wrap: wrap; gap: 0.55rem; align-items: end; margin: 0 0 0.75rem; }
-.table-tools label { display: grid; gap: 0.2rem; font-family: "Avenir Next", "Segoe UI", sans-serif; font-size: 0.72rem; letter-spacing: 0.05em; text-transform: uppercase; color: #57534e; }
-.table-tools input[type="search"], .table-tools input[type="number"] { min-width: 10rem; padding: 0.4rem 0.55rem; border: 1px solid #d9d1c4; border-radius: 8px; background: #fff; color: #1c1917; font: 0.95rem/1.2 Georgia, "Iowan Old Style", Palatino, serif; }
+.table-tools label { display: grid; gap: 0.2rem; min-width: 0; flex: 1 1 10rem; max-width: 16rem; font-family: "Avenir Next", "Segoe UI", sans-serif; font-size: 0.72rem; letter-spacing: 0.05em; text-transform: uppercase; color: #57534e; }
+.table-tools input[type="search"], .table-tools input[type="number"] { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; padding: 0.4rem 0.55rem; border: 1px solid #d9d1c4; border-radius: 8px; background: #fff; color: #1c1917; font: 0.95rem/1.2 Georgia, "Iowan Old Style", Palatino, serif; }
 .table-tools .check { display: flex; align-items: center; gap: 0.4rem; padding-bottom: 0.35rem; text-transform: none; letter-spacing: 0; font-size: 0.9rem; color: #3f3a34; }
 .table-tools .status { margin-left: auto; padding-bottom: 0.4rem; color: #57534e; font-size: 0.85rem; }
 th.sortable { cursor: pointer; user-select: none; }
@@ -1153,6 +1591,7 @@ th.sortable.desc .arrow::after { content: " ▼"; }
 th.sortable .arrow::after { content: " ↕"; font-size: 0.75em; }
 tr.hidden-row { display: none; }
 @media (min-width: 800px) { .glossary { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 700px) { th.name, td.name { max-width: 12rem; } }
 `
 	const sinceLabel = report.since ?? 'the first commit'
 	const stats = [
@@ -1160,24 +1599,78 @@ tr.hidden-row { display: none; }
 		statCard('Authors', formatCount(report.authorCount), ''),
 		statCard('Insertions', `+${formatCount(report.insertions)}`, 'plus'),
 		statCard('Deletions', `-${formatCount(report.deletions)}`, 'minus'),
-		statCard('Net', formatSigned(report.net), toneClass(report.net)),
+		statCard('Net', `${formatSigned(report.net)} ${motionOf(report.insertions, report.deletions)}`, toneClass(report.net)),
 		statCard('Tests', formatShare(report.testChurnShare), ''),
+		statCard('Generated', formatShare(report.generatedChurnShare), ''),
 	].join('')
-	const sections = [
-		`<section class="card" id="summary"><h2>Summary</h2><div class="stats">${stats}</div><p class="note">${escapeHtml(concentrationSentence(report))}</p>${htmlMe(report)}</section>`,
-		`<section class="card" id="how-to-read"><h2>How to read this</h2><p>${escapeHtml(scopeParagraph(report))}</p><div class="glossary">${GLOSSARY.map((entry) => `<article><h3>${escapeHtml(entry.term)}</h3><p>${escapeHtml(entry.meaning)}</p></article>`).join('')}</div></section>`,
-		SLICE_KEYS.map(
-			(slice) =>
-				`<section class="card"><h2>Top 5 ${escapeHtml(SLICE_TITLES[slice].toLowerCase())}</h2>${htmlTop(report.topAuthors[slice])}</section>`
-		).join(''),
-		`<section class="card"><h2>Directories</h2>${htmlBuckets(report.directories, 'Directory')}</section>`,
-		`<section class="card"><h2>Languages</h2>${htmlBuckets(report.languages, 'Extension')}</section>`,
-		`<section class="card"><h2>Months</h2>${htmlMonths(report.months)}</section>`,
-		SLICE_KEYS.map(
-			(slice) =>
-				`<section class="card"><h2>${escapeHtml(SLICE_TITLES[slice])}</h2>${htmlSlice(report.slices[slice])}</section>`
-		).join(''),
+	const cards: Array<{ id: string; label: string; html: string }> = [
+		{
+			id: 'summary',
+			label: 'Summary',
+			html: `<section class="card" id="summary"><h2>Summary</h2><div class="stats">${stats}</div>${htmlConcentration(report)}${htmlMe(report)}</section>`,
+		},
+		{
+			id: 'hot-files',
+			label: 'Hot files',
+			html: `<section class="card" id="hot-files"><h2>Hot files</h2>${htmlHot(report.hotFiles)}</section>`,
+		},
+		{
+			id: 'hot-modules',
+			label: 'Hot modules',
+			html: `<section class="card" id="hot-modules"><h2>Hot modules</h2>${htmlHot(report.hotModules)}</section>`,
+		},
 	]
+	if (report.previous !== null) {
+		cards.push({
+			id: 'previous',
+			label: 'Compare',
+			html: `<section class="card" id="previous"><h2>Previous period</h2>${htmlPrevious(report)}</section>`,
+		})
+	}
+	if (report.teams.length > 0) {
+		cards.push({
+			id: 'teams',
+			label: 'Teams',
+			html: `<section class="card" id="teams"><h2>Teams</h2>${htmlTeams(report.teams)}</section>`,
+		})
+	}
+	if (report.missingRepos.length > 0) {
+		cards.push({
+			id: 'missing',
+			label: 'Not cloned',
+			html: `<section class="card" id="missing"><h2>Not cloned</h2><p>${escapeHtml(report.missingRepos.join(', '))}</p></section>`,
+		})
+	}
+	for (const slice of SLICE_KEYS) {
+		cards.push({
+			id: `slice-${slice}`,
+			label: sliceNavLabel(slice),
+			html: `<section class="card" id="slice-${slice}"><h2>${escapeHtml(SLICE_TITLES[slice])}</h2>${htmlSlice(report.slices[slice])}</section>`,
+		})
+	}
+	cards.push(
+		{
+			id: 'directories',
+			label: 'Directories',
+			html: `<section class="card" id="directories"><h2>Directories</h2>${htmlBuckets(report.directories, 'Directory')}</section>`,
+		},
+		{
+			id: 'languages',
+			label: 'Languages',
+			html: `<section class="card" id="languages"><h2>Languages</h2>${htmlBuckets(report.languages, 'Extension')}</section>`,
+		},
+		{
+			id: 'months',
+			label: 'Months',
+			html: `<section class="card" id="months"><h2>Months</h2>${htmlMonths(report.months)}</section>`,
+		}
+	)
+	const glossary = GLOSSARY.map(
+		(entry) => `<article><h3>${escapeHtml(entry.term)}</h3><p>${escapeHtml(entry.meaning)}</p></article>`
+	).join('')
+	const howToRead = `<details class="card" id="how-to-read"><summary>How to read this</summary><p>${escapeHtml(scopeParagraph(report))}</p><div class="glossary">${glossary}</div></details>`
+	const navItems = [...cards.map((card) => ({ id: card.id, label: card.label })), { id: 'how-to-read', label: 'How to read' }]
+	const nav = `<nav class="contents">${navItems.map((item) => `<a href="#${item.id}">${escapeHtml(item.label)}</a>`).join('')}</nav>`
 	return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1194,7 +1687,9 @@ tr.hidden-row { display: none; }
 <p class="window">${escapeHtml(sinceLabel)} through ${escapeHtml(report.until)}</p>
 </header>
 <main class="wrap">
-${sections.join('\n')}
+${nav}
+${cards.map((card) => card.html).join('\n')}
+${howToRead}
 </main>
 <script>${htmlTableScript()}</script>
 </body>
@@ -1220,20 +1715,21 @@ function htmlTableScript(): string {
     return direction === 'asc' ? delta : -delta;
   };
   const visibleBodyRows = (table) => [...table.tBodies[0].rows].filter((row) => !row.dataset.footer);
+  const blockOf = (table) => table.closest('.table-block');
   const updateStatus = (table) => {
-    const status = table.closest('.card')?.querySelector('[data-table-status]');
+    const status = blockOf(table)?.querySelector('[data-table-status]');
     if (!status) return;
     const rows = visibleBodyRows(table);
     const shown = rows.filter((row) => !row.classList.contains('hidden-row')).length;
     status.textContent = 'Showing ' + shown + ' of ' + rows.length;
   };
   const applyFilters = (table) => {
-    const card = table.closest('.card');
-    if (!card) return;
-    const query = (card.querySelector('[data-filter-text]')?.value || '').trim().toLowerCase();
-    const minShareRaw = card.querySelector('[data-filter-min-share]')?.value;
+    const block = blockOf(table);
+    if (!block) return;
+    const query = (block.querySelector('[data-filter-text]')?.value || '').trim().toLowerCase();
+    const minShareRaw = block.querySelector('[data-filter-min-share]')?.value;
     const minShare = minShareRaw === undefined || minShareRaw === '' ? null : Number(minShareRaw);
-    const highlightedOnly = card.querySelector('[data-filter-you]')?.checked === true;
+    const highlightedOnly = block.querySelector('[data-filter-you]')?.checked === true;
     for (const row of visibleBodyRows(table)) {
       const haystack = (row.dataset.search || row.textContent || '').toLowerCase();
       const share = Number(row.dataset.churnShare || '0');
@@ -1280,9 +1776,9 @@ function htmlTableScript(): string {
         sortTable(table, column, next);
       });
     }
-    const card = table.closest('.card');
-    if (!card) continue;
-    for (const input of card.querySelectorAll('[data-filter-text], [data-filter-min-share], [data-filter-you]')) {
+    const block = blockOf(table);
+    if (!block) continue;
+    for (const input of block.querySelectorAll('[data-filter-text], [data-filter-min-share], [data-filter-you]')) {
       const eventName = input.type === 'checkbox' ? 'change' : 'input';
       input.addEventListener(eventName, () => applyFilters(table));
     }
@@ -1301,8 +1797,48 @@ function toneClass(value: number): string {
 	return ''
 }
 
+function coverPhrase(count: number, share: string): string {
+	const noun = count === 1 ? 'author' : 'authors'
+	const verb = count === 1 ? 'covers' : 'cover'
+	return `${formatCount(count)} ${noun} ${verb} ${share}`
+}
+
 function concentrationSentence(report: ReportModel): string {
-	return `Concentration: top author ${formatShare(report.concentration.topAuthorShare)}, top 3 ${formatShare(report.concentration.top3Share)}. ${formatCount(report.concentration.authorsForHalf)} authors cover 50% of churn, ${formatCount(report.concentration.authorsForEighty)} cover 80%.`
+	const concentration = report.concentration
+	return `Concentration: top author ${formatShare(concentration.topAuthorShare)}, top 3 ${formatShare(concentration.top3Share)}. ${coverPhrase(concentration.authorsForHalf, '50% of churn')}, ${coverPhrase(concentration.authorsForEighty, '80%')}.`
+}
+
+function humanConcentrationSentence(report: ReportModel): string {
+	const concentration = report.humanConcentration
+	return `top author ${formatShare(concentration.topAuthorShare)}, top 3 ${formatShare(concentration.top3Share)}. ${coverPhrase(concentration.authorsForHalf, '50% of churn')}, ${coverPhrase(concentration.authorsForEighty, '80%')}.`
+}
+
+function htmlConcentration(report: ReportModel): string {
+	const overall = `<p class="note">${escapeHtml(concentrationSentence(report))}</p>`
+	const same =
+		report.concentration.topAuthorShare === report.humanConcentration.topAuthorShare &&
+		report.concentration.top3Share === report.humanConcentration.top3Share &&
+		report.concentration.authorsForHalf === report.humanConcentration.authorsForHalf &&
+		report.concentration.authorsForEighty === report.humanConcentration.authorsForEighty
+	if (same) return overall
+	return `${overall}<p class="note">${escapeHtml(`Humans only: ${humanConcentrationSentence(report)}`)}</p>`
+}
+
+function sliceNavLabel(slice: SliceKey): string {
+	switch (slice) {
+		case 'all':
+			return 'All files'
+		case 'app':
+			return 'App'
+		case 'tests':
+			return 'Tests'
+		case 'generated':
+			return 'Generated'
+		default: {
+			const unreachable: never = slice
+			return unreachable
+		}
+	}
 }
 
 function meLines(report: ReportModel): string[] {
@@ -1427,19 +1963,10 @@ function personSlice(
 	return `<article><h4>${escapeHtml(title)}</h4><p class="slice-rank">${escapeHtml(rank)}</p><p class="metric"><span>Insertions</span><strong class="${toneClass(insertions)}">${escapeHtml(`+${formatCount(insertions)}`)}</strong></p><p class="metric"><span>Deletions</span><strong class="minus">${escapeHtml(`-${formatCount(deletions)}`)}</strong></p><p class="metric"><span>Net</span><strong class="${toneClass(net)}">${escapeHtml(formatSigned(net))}</strong></p><p class="metric"><span>Churn share</span><strong>${formatShare(churnShare)}</strong></p></article>`
 }
 
-function htmlTop(rows: AuthorRow[]): string {
-	if (rows.length === 0) return '<p>None.</p>'
-	return `<ol>${rows
-		.map((row) => {
-			const mark = row.you ? ' *' : ''
-			return `<li>${escapeHtml(row.name)}${mark} — ${formatShare(row.churnShare)} churn, +${formatCount(row.insertions)} / -${formatCount(row.deletions)}</li>`
-		})
-		.join('')}</ol>`
-}
-
 type HtmlCell = {
 	text: string
 	sort?: string | number
+	title?: string
 }
 
 type HtmlRow = {
@@ -1498,6 +2025,7 @@ function htmlMonths(months: MonthRow[]): string {
 }
 
 function htmlSlice(model: SliceModel): string {
+	if (model.authors.length === 0) return '<p class="empty">None.</p>'
 	const rows: HtmlRow[] = model.authors.map((author) => ({
 		cells: [
 			{ text: String(author.rank), sort: author.rank },
@@ -1539,6 +2067,7 @@ function htmlSlice(model: SliceModel): string {
 }
 
 function htmlTable(headers: string[], rows: HtmlRow[], options: HtmlTableOptions): string {
+	if (rows.some((row) => row.footer !== true) === false) return '<p class="empty">None.</p>'
 	const head = headers
 		.map((cell, index) => {
 			const className = htmlHeaderClass(index, options.leftColumns)
@@ -1557,14 +2086,15 @@ function htmlTable(headers: string[], rows: HtmlRow[], options: HtmlTableOptions
 			const cells = row.cells
 				.map((cell, index) => {
 					const sort = cell.sort === undefined ? '' : ` data-sort="${escapeHtml(String(cell.sort))}"`
-					return `<td${htmlCellClass(cell.text, index, options.leftColumns)}${sort}>${escapeHtml(cell.text)}</td>`
+					const title = cell.title === undefined ? '' : ` title="${escapeHtml(cell.title)}"`
+					return `<td${htmlCellClass(cell.text, index, options.leftColumns)}${sort}${title}>${escapeHtml(cell.text)}</td>`
 				})
 				.join('')
 			return `<tr${attrs.length === 0 ? '' : ` ${attrs.join(' ')}`}>${cells}</tr>`
 		})
 		.join('')
 	const tools = htmlTableTools(options, rows)
-	return `${tools}<table class="interactive"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`
+	return `<div class="table-block">${tools}<div class="table-scroll"><table class="interactive"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div></div>`
 }
 
 function htmlTableTools(options: HtmlTableOptions, rows: HtmlRow[]): string {
@@ -1639,9 +2169,17 @@ function printReport(report: ReportModel): void {
 		`Lines: +${report.insertions.toLocaleString('en-US')} / -${report.deletions.toLocaleString('en-US')} (net ${formatSigned(report.net)}).`
 	)
 	writeLine(`Tests are ${formatShare(report.testChurnShare)} of absolute churn.`)
-	writeLine(
-		`Concentration: top author ${formatShare(report.concentration.topAuthorShare)}, top 3 ${formatShare(report.concentration.top3Share)}. ${report.concentration.authorsForHalf.toLocaleString('en-US')} authors cover 50% of churn, ${report.concentration.authorsForEighty.toLocaleString('en-US')} cover 80%.`
-	)
+	writeLine(`Bots and generated paths are ${formatShare(report.generatedChurnShare)} of absolute churn.`)
+	writeLine(concentrationSentence(report))
+	writeLine(`Humans only: ${humanConcentrationSentence(report)}`)
+	printPrevious(report)
+	printHot('Hot files', report.hotFiles)
+	printHot('Hot modules', report.hotModules)
+	printTeams(report)
+	if (report.missingRepos.length > 0) {
+		writeLine('')
+		writeLine(`Not cloned: ${report.missingRepos.join(', ')}`)
+	}
 
 	if (report.me !== undefined) {
 		writeLine('')
@@ -1908,4 +2446,926 @@ function writeLine(text = ''): void {
 		return
 	}
 	process.stdout.write(`${text}\n`)
+}
+
+function previousBounds(
+	since: string | undefined,
+	sinceMs: number | undefined,
+	untilMs: number
+): { from: number; to: number } | undefined {
+	if (since === undefined || sinceMs === undefined) return undefined
+	const length = untilMs - sinceMs
+	if (length <= 0) return undefined
+	const to = sinceMs - 1
+	return { from: to - length, to }
+}
+
+function addPath(
+	buckets: Map<string, PathBucket>,
+	key: string,
+	rootPath: string,
+	relativePath: string,
+	current: CommitCursor,
+	insertions: number,
+	deletions: number
+): void {
+	const existing = buckets.get(key)
+	const bucket = existing ?? {
+		insertions: 0,
+		deletions: 0,
+		root: rootPath,
+		relativePath,
+		authors: new Map<string, PathAuthor>(),
+	}
+	if (existing === undefined) buckets.set(key, bucket)
+	bucket.insertions += insertions
+	bucket.deletions += deletions
+	const author = bucket.authors.get(current.email) ?? {
+		email: current.email,
+		name: current.name,
+		insertions: 0,
+		deletions: 0,
+	}
+	author.insertions += insertions
+	author.deletions += deletions
+	author.name = current.name
+	bucket.authors.set(current.email, author)
+}
+
+function moduleOf(filePath: string): string {
+	const parts = filePath.split('/')
+	if (parts.length <= 1) return '(root)'
+	if (parts.length === 2) return parts[0] ?? '(root)'
+	return `${parts[0]}/${parts[1]}`
+}
+
+function motionOf(insertions: number, deletions: number): Motion {
+	const churn = insertions + deletions
+	if (churn === 0) return 'thrash'
+	const net = insertions - deletions
+	if (Math.abs(net) / churn <= 0.2) return 'thrash'
+	if (net > 0) return 'growth'
+	return 'shrink'
+}
+
+function ownersToCover(bucket: PathBucket): number {
+	const total = bucket.insertions + bucket.deletions
+	if (total === 0) return 0
+	const authors = [...bucket.authors.values()].sort(
+		(left, right) => right.insertions + right.deletions - (left.insertions + left.deletions)
+	)
+	let covered = 0
+	let count = 0
+	for (const author of authors) {
+		covered += author.insertions + author.deletions
+		count += 1
+		if (covered / total >= 0.8) return count
+	}
+	return count
+}
+
+function topPathAuthor(bucket: PathBucket): PathAuthor | undefined {
+	let best: PathAuthor | undefined
+	for (const author of bucket.authors.values()) {
+		if (best === undefined) {
+			best = author
+			continue
+		}
+		const authorChurn = author.insertions + author.deletions
+		const bestChurn = best.insertions + best.deletions
+		if (authorChurn > bestChurn) best = author
+	}
+	return best
+}
+
+function hotRows(buckets: Map<string, PathBucket>, totalChurn: number, blame: boolean): HotPathRow[] {
+	return pathRows(buckets, totalChurn, blame, blame ? 15 : 12)
+}
+
+function pathRows(
+	buckets: Map<string, PathBucket>,
+	totalChurn: number,
+	blame: boolean,
+	limit: number
+): HotPathRow[] {
+	const rankedBuckets = [...buckets.entries()].sort(
+		(left, right) => right[1].insertions + right[1].deletions - (left[1].insertions + left[1].deletions)
+	)
+	const rows: HotPathRow[] = []
+	for (const [name, bucket] of rankedBuckets.slice(0, limit)) {
+		const churn = bucket.insertions + bucket.deletions
+		if (churn === 0) continue
+		const recent = topPathAuthor(bucket)
+		rows.push({
+			name,
+			insertions: bucket.insertions,
+			deletions: bucket.deletions,
+			net: bucket.insertions - bucket.deletions,
+			churnShare: percentNumber(churn, totalChurn),
+			motion: motionOf(bucket.insertions, bucket.deletions),
+			authorsForEighty: ownersToCover(bucket),
+			recentName: recent?.name ?? '(none)',
+			recentEmail: recent?.email ?? '',
+			survivingOwner: blame ? survivingOwner(bucket) : null,
+		})
+	}
+	return rows
+}
+
+function survivingOwner(bucket: PathBucket): string | null {
+	if (existsSync(join(bucket.root, bucket.relativePath)) === false) return null
+	const result = spawnSync(
+		'git',
+		['-C', bucket.root, 'blame', '-w', '--line-porcelain', '--', bucket.relativePath],
+		{ encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 20000 }
+	)
+	if (result.status !== 0 || result.stdout.length === 0) return null
+	const counts = new Map<string, { name: string; lines: number }>()
+	let name = ''
+	let email = ''
+	for (const line of result.stdout.split('\n')) {
+		if (line.startsWith('author ')) name = line.slice('author '.length)
+		else if (line.startsWith('author-mail ')) email = line.slice('author-mail '.length).replaceAll(/[<>]/g, '').toLowerCase()
+		else if (line.startsWith('\t')) {
+			const key = email || '(none)'
+			const existing = counts.get(key)
+			if (existing === undefined) counts.set(key, { name: name || key, lines: 1 })
+			else existing.lines += 1
+		}
+	}
+	let best: { label: string; lines: number } | undefined
+	for (const [mail, row] of counts) {
+		if (best === undefined || row.lines > best.lines) best = { label: `${row.name} <${mail}>`, lines: row.lines }
+	}
+	return best?.label ?? null
+}
+
+function isBotEmail(email: string, extra: Set<string>): boolean {
+	if (extra.has(email)) return true
+	if (email.includes('[bot]')) return true
+	const local = email.split('@')[0] ?? ''
+	return local === 'dependabot' || local === 'renovate' || local === 'github-actions'
+}
+
+function isGeneratedPath(filePath: string, patterns: string[]): boolean {
+	const lower = filePath.toLowerCase()
+	const defaults = ['/generated/', '/__generated__/', '.generated.', '.gen.']
+	for (const pattern of [...defaults, ...patterns]) {
+		if (pattern.startsWith('*.')) {
+			if (lower.endsWith(pattern.slice(1).toLowerCase())) return true
+			continue
+		}
+		if (lower.includes(pattern.toLowerCase())) return true
+	}
+	return false
+}
+
+function emptyConfig(): RepoConfig {
+	return { teams: new Map(), bots: new Set(), generated: [] }
+}
+
+function loadConfig(rootPath: string): RepoConfig {
+	const config = emptyConfig()
+	const fullPath = join(rootPath, 'git-author-churn.json')
+	if (existsSync(fullPath)) applyConfigJson(config, readJson(fullPath))
+	const teamsPath = join(rootPath, 'git-author-churn.teams.json')
+	if (existsSync(teamsPath) && config.teams.size === 0) {
+		const parsed = readJson(teamsPath)
+		if (isRecord(parsed)) config.teams = teamMap(parsed)
+	}
+	if (config.teams.size === 0) config.teams = codeownersTeams(rootPath)
+	return config
+}
+
+function mergeConfigs(roots: string[]): RepoConfig {
+	const config = emptyConfig()
+	for (const rootPath of roots) {
+		const next = loadConfig(rootPath)
+		for (const [name, emails] of next.teams) {
+			const existing = config.teams.get(name) ?? []
+			config.teams.set(name, [...new Set([...existing, ...emails])])
+		}
+		for (const bot of next.bots) config.bots.add(bot)
+		config.generated.push(...next.generated)
+	}
+	return config
+}
+
+function readJson(filePath: string): unknown {
+	try {
+		return JSON.parse(readFileSync(filePath, 'utf8'))
+	} catch {
+		process.stderr.write(`Could not read ${filePath}\n`)
+		return undefined
+	}
+}
+
+function applyConfigJson(config: RepoConfig, parsed: unknown): void {
+	if (!isRecord(parsed)) return
+	const teams = parsed.teams
+	if (isRecord(teams)) config.teams = teamMap(teams)
+	else if (teams === undefined) config.teams = teamMap(parsed)
+	const bots = parsed.bots
+	if (Array.isArray(bots)) {
+		for (const bot of bots) {
+			if (typeof bot === 'string') config.bots.add(bot.toLowerCase())
+		}
+	}
+	const generated = parsed.generated
+	if (Array.isArray(generated)) {
+		for (const pattern of generated) {
+			if (typeof pattern === 'string') config.generated.push(pattern)
+		}
+	}
+}
+
+function teamMap(record: Record<string, unknown>): Map<string, string[]> {
+	const teams = new Map<string, string[]>()
+	for (const [name, value] of Object.entries(record)) {
+		if (name === 'teams' || name === 'bots' || name === 'generated') continue
+		if (!Array.isArray(value)) continue
+		const emails = value.filter((email): email is string => typeof email === 'string').map((email) => email.toLowerCase())
+		if (emails.length > 0) teams.set(name, emails)
+	}
+	return teams
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && Array.isArray(value) === false
+}
+
+function codeownersTeams(rootPath: string): Map<string, string[]> {
+	const teams = new Map<string, string[]>()
+	for (const relative of ['CODEOWNERS', '.github/CODEOWNERS']) {
+		const filePath = join(rootPath, relative)
+		if (existsSync(filePath) === false) continue
+		const text = readFileSync(filePath, 'utf8')
+		for (const line of text.split('\n')) {
+			const trimmed = line.trim()
+			if (trimmed.length === 0 || trimmed.startsWith('#')) continue
+			for (const token of trimmed.split(/\s+/).slice(1)) {
+				const email = token.replace(/^<|>$/g, '').toLowerCase()
+				if (email.includes('@') === false || email.includes('.') === false) continue
+				if (email.startsWith('@')) continue
+				teams.set(email, [email])
+			}
+		}
+	}
+	return teams
+}
+
+function teamRows(
+	authorList: AuthorStats[],
+	teams: Map<string, string[]>,
+	bots: Set<string>,
+	totalChurn: number
+): TeamRow[] {
+	if (teams.size === 0) return []
+	const emailToTeam = new Map<string, string>()
+	for (const [team, emails] of teams) {
+		for (const email of emails) emailToTeam.set(email, team)
+	}
+	const sliceTotals = {} as Record<SliceKey, number>
+	for (const slice of SLICE_KEYS) sliceTotals[slice] = absoluteChurn(sumSlice(authorList, slice))
+	const buckets = new Map<string, { emails: Set<string>; commits: Set<string>; slices: Record<SliceKey, LineStats> }>()
+	for (const author of authorList) {
+		const team = emailToTeam.get(author.email) ?? (isBotEmail(author.email, bots) ? '(bots)' : '(unassigned)')
+		const existing = buckets.get(team) ?? { emails: new Set<string>(), commits: new Set<string>(), slices: emptySliceStats() }
+		if (buckets.has(team) === false) buckets.set(team, existing)
+		existing.emails.add(author.email)
+		for (const slice of SLICE_KEYS) mergeStats(existing.slices[slice], author[slice])
+	}
+	const rows: TeamRow[] = []
+	for (const [name, bucket] of buckets) {
+		const churn = absoluteChurn(bucket.slices.all)
+		if (churn === 0) continue
+		const shares = {} as Record<SliceKey, number>
+		for (const slice of SLICE_KEYS) shares[slice] = percentNumber(absoluteChurn(bucket.slices[slice]), sliceTotals[slice])
+		rows.push({
+			name,
+			authors: bucket.emails.size,
+			commits: bucket.slices.all.commits.size,
+			insertions: bucket.slices.all.insertions,
+			deletions: bucket.slices.all.deletions,
+			net: bucket.slices.all.insertions - bucket.slices.all.deletions,
+			churnShare: percentNumber(churn, totalChurn),
+			slices: shares,
+		})
+	}
+	rows.sort((left, right) => right.insertions + right.deletions - (left.insertions + left.deletions))
+	return rows
+}
+
+function emptySliceStats(): Record<SliceKey, LineStats> {
+	return { all: emptyStats(), app: emptyStats(), tests: emptyStats(), generated: emptyStats() }
+}
+
+function previousModel(collected: Collected, bots: Set<string>): PreviousModel | null {
+	if (collected.previousSince === null || collected.previousUntil === null) return null
+	const currentChurn = absoluteChurn(sumSlice(collected.authors, 'all'))
+	const previousChurn = absoluteChurn(sumSlice(collected.previousAuthors, 'all'))
+	const currentRanked = ranked(collected.authors, 'all')
+	const previousRanked = ranked(collected.previousAuthors, 'all')
+	const previousRank = new Map(previousRanked.map((author, index) => [author.email, index + 1]))
+	const previousShare = new Map(
+		previousRanked.map((author) => [author.email, percentNumber(absoluteChurn(author.all), previousChurn)])
+	)
+	const authors: ShareChange[] = currentRanked.slice(0, 10).map((author, index) => {
+		const share = percentNumber(absoluteChurn(author.all), currentChurn)
+		const before = previousShare.get(author.email) ?? 0
+		return {
+			name: displayName(author),
+			email: author.email,
+			rank: index + 1,
+			previousRank: previousRank.get(author.email) ?? null,
+			churnShare: share,
+			previousChurnShare: before,
+			delta: roundTenth(share - before),
+		}
+	})
+	const seen = new Set(authors.map((author) => author.email))
+	for (const [index, author] of previousRanked.slice(0, 10).entries()) {
+		if (seen.has(author.email)) continue
+		const before = previousShare.get(author.email) ?? 0
+		authors.push({
+			name: displayName(author),
+			email: author.email,
+			rank: null,
+			previousRank: index + 1,
+			churnShare: 0,
+			previousChurnShare: before,
+			delta: roundTenth(0 - before),
+		})
+	}
+	const humans = collected.authors.filter((author) => isBotEmail(author.email, bots) === false)
+	const previousHumans = collected.previousAuthors.filter((author) => isBotEmail(author.email, bots) === false)
+	const topNow = topShare(humans, 1, absoluteChurn(sumSlice(humans, 'all')))
+	const topBefore = topShare(previousHumans, 1, absoluteChurn(sumSlice(previousHumans, 'all')))
+	const slices = {} as PreviousModel['slices']
+	for (const slice of SLICE_KEYS) {
+		const nowShare = percentNumber(absoluteChurn(sumSlice(collected.authors, slice)), currentChurn)
+		const beforeShare = percentNumber(absoluteChurn(sumSlice(collected.previousAuthors, slice)), previousChurn)
+		const now = topSliceShare(collected.authors, slice)
+		const before = topSliceShare(collected.previousAuthors, slice)
+		slices[slice] = {
+			churnShare: nowShare,
+			previousChurnShare: beforeShare,
+			shareDelta: roundTenth(nowShare - beforeShare),
+			topAuthorShare: now,
+			previousTopAuthorShare: before,
+			delta: roundTenth(now - before),
+		}
+	}
+	return {
+		since: collected.previousSince,
+		until: collected.previousUntil,
+		topAuthorShare: topBefore,
+		topAuthorShareDelta: roundTenth(topNow - topBefore),
+		authors,
+		directories: directoryChanges(collected, currentChurn, previousChurn),
+		slices,
+	}
+}
+
+function directoryChanges(
+	collected: Collected,
+	currentChurn: number,
+	previousChurn: number
+): PreviousModel['directories'] {
+	const current = bucketRows(collected.directories, currentChurn).slice(0, 8)
+	const previousRows = bucketRows(collected.previousDirectories, previousChurn)
+	const previous = new Map(previousRows.map((row) => [row.name, row.churnShare]))
+	const previousRank = new Map(previousRows.map((row, index) => [row.name, index + 1]))
+	const rows = current.map((row, index) => {
+		const before = previous.get(row.name) ?? 0
+		return {
+			name: row.name,
+			rank: index + 1,
+			previousRank: previousRank.get(row.name) ?? null,
+			churnShare: row.churnShare,
+			previousChurnShare: before,
+			delta: roundTenth(row.churnShare - before),
+		}
+	})
+	const seen = new Set(rows.map((row) => row.name))
+	for (const [index, row] of previousRows.slice(0, 8).entries()) {
+		if (seen.has(row.name)) continue
+		rows.push({
+			name: row.name,
+			rank: null,
+			previousRank: index + 1,
+			churnShare: 0,
+			previousChurnShare: row.churnShare,
+			delta: roundTenth(0 - row.churnShare),
+		})
+	}
+	return rows
+}
+
+function roundTenth(value: number): number {
+	return Math.round(value * 10) / 10
+}
+
+function mergeCollected(parts: Collected[]): Collected {
+	const first = parts[0]
+	if (first === undefined) {
+		process.stderr.write('No git repositories to report.\n')
+		process.exit(1)
+	}
+	const merged = first
+	for (const part of parts.slice(1)) {
+		merged.authors = mergeAuthors(merged.authors, part.authors)
+		merged.previousAuthors = mergeAuthors(merged.previousAuthors, part.previousAuthors)
+		mergeBuckets(merged.directories, part.directories)
+		mergeBuckets(merged.previousDirectories, part.previousDirectories)
+		mergeBuckets(merged.languages, part.languages)
+		mergeBuckets(merged.months, part.months)
+		mergePaths(merged.files, part.files)
+		mergePaths(merged.modules, part.modules)
+	}
+	return merged
+}
+
+function mergeAuthors(left: AuthorStats[], right: AuthorStats[]): AuthorStats[] {
+	const byEmail = new Map(left.map((author) => [author.email, author]))
+	for (const author of right) {
+		const existing = byEmail.get(author.email)
+		if (existing === undefined) {
+			byEmail.set(author.email, author)
+			continue
+		}
+		for (const slice of SLICE_KEYS) mergeStats(existing[slice], author[slice])
+		for (const [name, count] of author.nameCounts) {
+			existing.nameCounts.set(name, (existing.nameCounts.get(name) ?? 0) + count)
+		}
+	}
+	return [...byEmail.values()]
+}
+
+function mergeStats(into: LineStats, from: LineStats): void {
+	for (const hash of from.commits) into.commits.add(hash)
+	into.insertions += from.insertions
+	into.deletions += from.deletions
+}
+
+function mergeBuckets(into: Map<string, ChurnBucket>, from: Map<string, ChurnBucket>): void {
+	for (const [key, bucket] of from) addBucket(into, key, bucket.insertions, bucket.deletions)
+}
+
+function mergePaths(into: Map<string, PathBucket>, from: Map<string, PathBucket>): void {
+	for (const [key, bucket] of from) {
+		const existing = into.get(key)
+		if (existing === undefined) {
+			into.set(key, bucket)
+			continue
+		}
+		existing.insertions += bucket.insertions
+		existing.deletions += bucket.deletions
+		for (const [email, author] of bucket.authors) {
+			const prior = existing.authors.get(email)
+			if (prior === undefined) existing.authors.set(email, author)
+			else {
+				prior.insertions += author.insertions
+				prior.deletions += author.deletions
+			}
+		}
+	}
+}
+
+function resolveRoots(reportOptions: Options): { present: string[]; missing: string[] } {
+	if (reportOptions.githubOrg !== undefined) {
+		const base = reportOptions.repos ?? process.cwd()
+		const present: string[] = []
+		const missing: string[] = []
+		for (const name of githubRepoNames(reportOptions.githubOrg)) {
+			const dir = join(base, name)
+			if (existsSync(join(dir, '.git'))) present.push(dir)
+			else missing.push(name)
+		}
+		return { present, missing }
+	}
+	if (reportOptions.repos !== undefined) {
+		const present = readdirSync(reportOptions.repos, { withFileTypes: true })
+			.filter((entry) => entry.isDirectory() && existsSync(join(reportOptions.repos ?? '', entry.name, '.git')))
+			.map((entry) => join(reportOptions.repos ?? '', entry.name))
+		return { present, missing: [] }
+	}
+	return { present: [repoRoot()], missing: [] }
+}
+
+function githubRepoNames(org: string): string[] {
+	const result = spawnSync('gh', ['repo', 'list', org, '--limit', '200', '--json', 'name'], { encoding: 'utf8' })
+	if (result.status !== 0) {
+		process.stderr.write(result.stderr || `Could not list repositories for ${org}\n`)
+		process.exit(1)
+	}
+	const parsed: unknown = JSON.parse(result.stdout)
+	if (!Array.isArray(parsed)) return []
+	const names: string[] = []
+	for (const row of parsed) {
+		if (isRecord(row) && typeof row.name === 'string') names.push(row.name)
+	}
+	return names
+}
+
+function protectedFindings(collected: Collected, prefixes: string[], totalChurn: number): HotPathRow[] {
+	if (prefixes.length === 0) return []
+	const matched = new Map<string, PathBucket>()
+	for (const buckets of [collected.files, collected.modules]) {
+		for (const [name, bucket] of buckets) {
+			if (prefixes.some((prefix) => pathMatches(name, prefix))) matched.set(name, bucket)
+		}
+	}
+	return pathRows(matched, totalChurn, false, matched.size)
+}
+
+function pathMatches(name: string, prefix: string): boolean {
+	return name === prefix || name.startsWith(`${prefix}/`)
+}
+
+function baselineFailures(report: ReportModel, reportOptions: Options): string[] {
+	if (reportOptions.baseline === undefined) return []
+	let baseline: Partial<ReportModel>
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(reportOptions.baseline, 'utf8'))
+		if (!isRecord(parsed)) throw new Error('baseline is not an object')
+		baseline = parsed as Partial<ReportModel>
+	} catch {
+		process.stderr.write(`Could not read baseline ${reportOptions.baseline}\n`)
+		process.exit(1)
+	}
+	const reasons: string[] = []
+	const baselineHuman = baseline.humanConcentration?.topAuthorShare
+	const previousShare = typeof baselineHuman === 'number' ? baselineHuman : baseline.concentration?.topAuthorShare
+	const currentShare = typeof baselineHuman === 'number' ? report.humanConcentration.topAuthorShare : report.concentration.topAuthorShare
+	if (typeof previousShare === 'number' && currentShare > previousShare) {
+		reasons.push(`Top author share rose from ${formatShare(previousShare)} to ${formatShare(currentShare)}.`)
+	}
+	const before = new Map((baseline.hotFiles ?? []).map((row) => [row.name, row.authorsForEighty]))
+	for (const row of report.hotFiles) {
+		const prior = before.get(row.name)
+		if (prior !== undefined && prior > 1 && row.authorsForEighty === 1) reasons.push(`${row.name} became a single owner.`)
+	}
+	for (const row of report.protectedFindings) {
+		if (row.authorsForEighty === 1) reasons.push(`Protected path ${row.name} is a single owner.`)
+	}
+	return reasons
+}
+
+function pullRequestNote(reportOptions: Options, rootPath: string, collected: Collected, prefix: string): string {
+	const base = reportOptions.base ?? defaultBase(rootPath)
+	const diff = spawnSync('git', ['-C', rootPath, 'diff', '--numstat', `${base}...HEAD`], {
+		encoding: 'utf8',
+		maxBuffer: 32 * 1024 * 1024,
+	})
+	if (diff.status !== 0) return `Could not diff ${base}...HEAD.\n`
+	let insertions = 0
+	let deletions = 0
+	const lines: string[] = []
+	let singleOwner = false
+	for (const line of diff.stdout.split('\n')) {
+		if (line.length === 0) continue
+		const [addedRaw, deletedRaw, ...pathParts] = line.split('\t')
+		if (addedRaw === undefined || deletedRaw === undefined || addedRaw === '-' || deletedRaw === '-') continue
+		const added = Number(addedRaw)
+		const removed = Number(deletedRaw)
+		if (!Number.isInteger(added) || !Number.isInteger(removed)) continue
+		const filePath = normalizeGitPath(pathParts.join('\t'))
+		insertions += added
+		deletions += removed
+		const fileBucket = collected.files.get(`${prefix}${filePath}`)
+		const moduleBucket = collected.modules.get(`${prefix}${moduleOf(filePath)}`)
+		const owners = fileBucket === undefined ? 0 : ownersToCover(fileBucket)
+		if ((moduleBucket !== undefined && ownersToCover(moduleBucket) === 1) || owners === 1) singleOwner = true
+		const recent = fileBucket === undefined ? [] : [...fileBucket.authors.values()]
+			.sort((left, right) => right.insertions + right.deletions - (left.insertions + left.deletions))
+			.slice(0, 3)
+			.map((author) => author.name)
+		lines.push(
+			`- ${filePath}: ${motionOf(added, removed)}, recent ${recent.join(', ') || 'none'}, owners to 80% ${owners}`
+		)
+	}
+	const churn = insertions + deletions
+	const header = singleOwner
+		? 'This diff touches a single-owner path.'
+		: 'No touched path in this window is a single owner.'
+	return [`Diff against ${base}: +${formatCount(insertions)} / -${formatCount(deletions)} (churn ${formatCount(churn)}).`, header, ...lines.slice(0, 30), ''].join('\n')
+}
+
+function defaultBase(rootPath: string): string {
+	for (const ref of ['origin/HEAD', 'main', 'master']) {
+		const result = spawnSync('git', ['-C', rootPath, 'rev-parse', '--verify', '--quiet', ref], { encoding: 'utf8' })
+		if (result.status === 0) return ref
+	}
+	return 'HEAD'
+}
+
+function postPullRequestNote(rootPath: string, pr: string, note: string): void {
+	const result = spawnSync('gh', ['pr', 'comment', pr, '--body', note], { cwd: rootPath, encoding: 'utf8' })
+	if (result.status !== 0) process.stderr.write(result.stderr || 'gh pr comment failed\n')
+}
+
+function renderDigest(report: ReportModel): string {
+	const lines = [
+		`git-author-churn — ${report.repo}`,
+		`Window: ${report.since ?? 'the first commit'} through ${report.until}`,
+	]
+	if (report.previous === null) lines.push(`Human top author ${formatShare(report.humanConcentration.topAuthorShare)}. No previous period.`)
+	else {
+		lines.push(
+			`Human top author ${formatShare(report.previous.topAuthorShare)} → ${formatShare(report.humanConcentration.topAuthorShare)} (${formatSignedDelta(report.previous.topAuthorShareDelta)}).`
+		)
+	}
+	lines.push('', 'Hottest paths')
+	const hottest = report.hotFiles.slice(0, 5)
+	if (hottest.length === 0) lines.push('None.')
+	for (const row of hottest) {
+		lines.push(
+			`${row.name}  ${row.motion}  +${formatCount(row.insertions)} / -${formatCount(row.deletions)}  owners to 80% ${row.authorsForEighty}  recent ${row.recentName}`
+		)
+	}
+	lines.push('', 'Ownership changes')
+	const changes = report.hotFiles.filter((row) => ownershipChanged(row))
+	if (changes.length === 0) lines.push('None.')
+	for (const row of changes) lines.push(`${row.name}: recent ${row.recentName}, surviving ${row.survivingOwner}`)
+	if (report.missingRepos.length > 0) lines.push('', `Not cloned: ${report.missingRepos.join(', ')}`)
+	return `${lines.join('\n')}\n`
+}
+
+function ownershipChanged(row: HotPathRow): boolean {
+	if (row.survivingOwner === null || row.recentEmail.length === 0) return false
+	return row.survivingOwner.toLowerCase().includes(row.recentEmail) === false
+}
+
+function formatSignedDelta(value: number): string {
+	if (value > 0) return `+${value.toFixed(1)}`
+	return value.toFixed(1)
+}
+
+function postSlack(webhook: string, text: string): void {
+	const result = spawnSync(
+		'curl',
+		['-sS', '-o', '/dev/null', '-w', '%{http_code}', '-X', 'POST', '-H', 'content-type: application/json', '--data', JSON.stringify({ text }), webhook],
+		{ encoding: 'utf8' }
+	)
+	if (result.status !== 0 || result.stdout.startsWith('2') === false) {
+		process.stderr.write(result.stderr || `Slack webhook returned ${result.stdout || 'an error'}\n`)
+	}
+}
+
+function sendDigest(address: string, text: string): void {
+	const message = `To: ${address}\nSubject: git-author-churn\n\n${text}`
+	const result = spawnSync('sendmail', ['-t'], { input: message, encoding: 'utf8' })
+	if (result.error !== undefined || result.status !== 0) {
+		process.stderr.write(result.stderr || 'sendmail failed\n')
+	}
+}
+
+function printPrevious(report: ReportModel): void {
+	if (report.previous === null) return
+	const previous = report.previous
+	writeLine('')
+	writeLine(`Previous period: ${previous.since} through ${previous.until}`)
+	writeLine(
+		`Human top author share ${formatShare(previous.topAuthorShare)} → ${formatShare(report.humanConcentration.topAuthorShare)} (${formatSignedDelta(previous.topAuthorShareDelta)}).`
+	)
+	for (const author of previous.authors) {
+		const place = author.rank === null ? 'gone' : `${author.rank}.`
+		const prior = author.previousRank === null ? 'new' : `#${author.previousRank}`
+		writeLine(
+			`${place} ${author.name}  ${formatShare(author.previousChurnShare)} → ${formatShare(author.churnShare)} (${formatSignedDelta(author.delta)}, was ${prior})`
+		)
+	}
+	writeLine('Slices')
+	for (const slice of SLICE_KEYS) {
+		const row = previous.slices[slice]
+		writeLine(
+			`  ${SLICE_TITLES[slice]}  ${formatShare(row.previousChurnShare)} → ${formatShare(row.churnShare)} (${formatSignedDelta(row.shareDelta)}), top author ${formatShare(row.previousTopAuthorShare)} → ${formatShare(row.topAuthorShare)} (${formatSignedDelta(row.delta)})`
+		)
+	}
+	writeLine('Directories')
+	for (const directory of previous.directories) {
+		const place = directory.rank === null ? 'gone' : `${directory.rank}.`
+		const prior = directory.previousRank === null ? 'new' : `#${directory.previousRank}`
+		writeLine(
+			`  ${place} ${directory.name}  ${formatShare(directory.previousChurnShare)} → ${formatShare(directory.churnShare)} (${formatSignedDelta(directory.delta)}, was ${prior})`
+		)
+	}
+}
+
+function printHot(title: string, rows: HotPathRow[]): void {
+	writeLine('')
+	writeLine(title)
+	if (rows.length === 0) {
+		writeLine('None.')
+		return
+	}
+	const table = [['Path', 'Motion', 'Insertions', 'Deletions', 'Net', 'Owners to 80%', 'Recent', 'Surviving']]
+	for (const row of rows) {
+		table.push([
+			row.name,
+			row.motion,
+			formatCount(row.insertions),
+			formatCount(row.deletions),
+			formatSigned(row.net),
+			String(row.authorsForEighty),
+			row.recentName,
+			row.survivingOwner ?? '',
+		])
+	}
+	writeTable(table, new Set([0, 1, 6, 7]))
+}
+
+function printTeams(report: ReportModel): void {
+	if (report.teams.length === 0) return
+	writeLine('')
+	writeLine('Teams')
+	const table = [['Team', 'Authors', 'Commits', 'Insertions', 'Deletions', 'Net', 'Churn share', 'App', 'Tests', 'Generated']]
+	for (const team of report.teams) {
+		table.push([
+			team.name,
+			formatCount(team.authors),
+			formatCount(team.commits),
+			formatCount(team.insertions),
+			formatCount(team.deletions),
+			formatSigned(team.net),
+			formatShare(team.churnShare),
+			formatShare(team.slices.app),
+			formatShare(team.slices.tests),
+			formatShare(team.slices.generated),
+		])
+	}
+	writeTable(table, new Set([0]))
+}
+
+function markdownPrevious(report: ReportModel): string[] {
+	if (report.previous === null) return []
+	const previous = report.previous
+	const lines = [
+		'## Previous period',
+		'',
+		`${previous.since} through ${previous.until}. Human top author share ${formatShare(previous.topAuthorShare)} → ${formatShare(report.humanConcentration.topAuthorShare)} (${formatSignedDelta(previous.topAuthorShareDelta)}).`,
+		'',
+	]
+	for (const author of previous.authors) {
+		const place = author.rank === null ? 'gone' : `#${author.rank}`
+		const prior = author.previousRank === null ? 'new' : `#${author.previousRank}`
+		lines.push(
+			`- ${author.name}: ${place}, ${formatShare(author.previousChurnShare)} → ${formatShare(author.churnShare)} (${formatSignedDelta(author.delta)}, was ${prior})`
+		)
+	}
+	lines.push('')
+	for (const slice of SLICE_KEYS) {
+		const row = previous.slices[slice]
+		lines.push(
+			`- ${SLICE_TITLES[slice]}: ${formatShare(row.previousChurnShare)} → ${formatShare(row.churnShare)} (${formatSignedDelta(row.shareDelta)}), top author ${formatShare(row.previousTopAuthorShare)} → ${formatShare(row.topAuthorShare)} (${formatSignedDelta(row.delta)})`
+		)
+	}
+	lines.push('')
+	for (const directory of previous.directories) {
+		const place = directory.rank === null ? 'gone' : `#${directory.rank}`
+		const prior = directory.previousRank === null ? 'new' : `#${directory.previousRank}`
+		lines.push(
+			`- ${directory.name}: ${place}, ${formatShare(directory.previousChurnShare)} → ${formatShare(directory.churnShare)} (${formatSignedDelta(directory.delta)}, was ${prior})`
+		)
+	}
+	lines.push('')
+	return lines
+}
+
+function markdownHot(rows: HotPathRow[]): string {
+	if (rows.length === 0) return 'None.'
+	const lines = ['| Path | Motion | Net | Owners to 80% | Recent | Surviving |', '| --- | --- | ---: | ---: | --- | --- |']
+	for (const row of rows) {
+		lines.push(
+			`| ${escapeMd(row.name)} | ${row.motion} | ${formatSigned(row.net)} | ${row.authorsForEighty} | ${escapeMd(row.recentName)} | ${escapeMd(row.survivingOwner ?? '')} |`
+		)
+	}
+	return lines.join('\n')
+}
+
+function markdownTeams(rows: TeamRow[]): string {
+	const lines = ['| Team | Authors | Churn share | App | Tests | Generated | Net |', '| --- | ---: | ---: | ---: | ---: | ---: | ---: |']
+	for (const team of rows) {
+		lines.push(
+			`| ${escapeMd(team.name)} | ${formatCount(team.authors)} | ${formatShare(team.churnShare)} | ${formatShare(team.slices.app)} | ${formatShare(team.slices.tests)} | ${formatShare(team.slices.generated)} | ${formatSigned(team.net)} |`
+		)
+	}
+	return lines.join('\n')
+}
+
+function htmlPrevious(report: ReportModel): string {
+	if (report.previous === null) return ''
+	const previous = report.previous
+	const authors = htmlTable(
+		['Rank', 'Author', 'Was', 'Previous share', 'Share', 'Delta'],
+		previous.authors.map((author) => ({
+			cells: [
+				{ text: author.rank === null ? 'gone' : String(author.rank), sort: author.rank ?? 99 },
+				{ text: author.name, sort: author.name },
+				{ text: author.previousRank === null ? 'new' : `#${author.previousRank}`, sort: author.previousRank ?? 0 },
+				{ text: formatShare(author.previousChurnShare), sort: author.previousChurnShare },
+				{ text: formatShare(author.churnShare), sort: author.churnShare },
+				{ text: formatSignedDelta(author.delta), sort: author.delta },
+			],
+			search: author.name,
+			churnShare: author.churnShare,
+		})),
+		{ leftColumns: new Set([0, 1, 2]), filters: 'search', searchLabel: 'Author' }
+	)
+	const slices = htmlTable(
+		['Slice', 'Previous share', 'Share', 'Delta', 'Previous top author', 'Top author', 'Top delta'],
+		SLICE_KEYS.map((slice) => {
+			const row = previous.slices[slice]
+			return {
+				cells: [
+					{ text: SLICE_TITLES[slice], sort: SLICE_TITLES[slice] },
+					{ text: formatShare(row.previousChurnShare), sort: row.previousChurnShare },
+					{ text: formatShare(row.churnShare), sort: row.churnShare },
+					{ text: formatSignedDelta(row.shareDelta), sort: row.shareDelta },
+					{ text: formatShare(row.previousTopAuthorShare), sort: row.previousTopAuthorShare },
+					{ text: formatShare(row.topAuthorShare), sort: row.topAuthorShare },
+					{ text: formatSignedDelta(row.delta), sort: row.delta },
+				],
+				search: SLICE_TITLES[slice],
+				churnShare: row.churnShare,
+			}
+		}),
+		{ leftColumns: new Set([0]), searchLabel: 'Slice' }
+	)
+	const directories = previous.directories.filter(
+		(directory) => directory.churnShare !== 0 || directory.previousChurnShare !== 0
+	)
+	const directoryTable = htmlTable(
+		['Rank', 'Directory', 'Was', 'Previous share', 'Share', 'Delta'],
+		directories.map((directory) => ({
+			cells: [
+				{ text: directory.rank === null ? 'gone' : String(directory.rank), sort: directory.rank ?? 99 },
+				{ text: directory.name, sort: directory.name },
+				{ text: directory.previousRank === null ? 'new' : `#${directory.previousRank}`, sort: directory.previousRank ?? 0 },
+				{ text: formatShare(directory.previousChurnShare), sort: directory.previousChurnShare },
+				{ text: formatShare(directory.churnShare), sort: directory.churnShare },
+				{ text: formatSignedDelta(directory.delta), sort: directory.delta },
+			],
+			search: directory.name,
+			churnShare: directory.churnShare,
+		})),
+		{ leftColumns: new Set([0, 1, 2]), filters: 'search', searchLabel: 'Directory' }
+	)
+	return `<p class="note">${escapeHtml(previous.since)} through ${escapeHtml(previous.until)}. Human top author share ${escapeHtml(formatShare(previous.topAuthorShare))} → ${escapeHtml(formatShare(report.humanConcentration.topAuthorShare))} (${escapeHtml(formatSignedDelta(previous.topAuthorShareDelta))}).</p><h3>Authors</h3>${authors}<h3>Slices</h3>${slices}<h3>Directories</h3>${directoryTable}`
+}
+
+function htmlHot(rows: HotPathRow[]): string {
+	if (rows.length === 0) return '<p class="empty">None.</p>'
+	return htmlTable(
+		['Path', 'Motion', 'Insertions', 'Deletions', 'Net', 'To 80%', 'Recent', 'Surviving'],
+		rows.map((row) => {
+			const owner = survivingLabel(row.survivingOwner)
+			return {
+				cells: [
+					{ text: row.name, sort: row.name },
+					{ text: row.motion, sort: row.motion },
+					{ text: formatCount(row.insertions), sort: row.insertions },
+					{ text: formatCount(row.deletions), sort: row.deletions },
+					{ text: formatSigned(row.net), sort: row.net },
+					{ text: String(row.authorsForEighty), sort: row.authorsForEighty },
+					{ text: row.recentName, sort: row.recentName },
+					{ text: owner.text, sort: owner.text, title: owner.title },
+				],
+				search: `${row.name} ${row.recentName} ${owner.text}`,
+				churnShare: row.churnShare,
+			}
+		}),
+		{ leftColumns: new Set([0, 1, 6, 7]), filters: 'search', searchLabel: 'Path' }
+	)
+}
+
+function survivingLabel(owner: string | null): { text: string; title?: string } {
+	if (owner === null || owner.length === 0) return { text: '' }
+	const split = owner.lastIndexOf(' <')
+	if (split === -1) return { text: owner }
+	return { text: owner.slice(0, split), title: owner }
+}
+
+function htmlTeams(rows: TeamRow[]): string {
+	return htmlTable(
+		['Team', 'Authors', 'Commits', 'Insertions', 'Deletions', 'Net', 'Churn share', 'App', 'Tests', 'Generated'],
+		rows.map((team) => ({
+			cells: [
+				{ text: team.name, sort: team.name },
+				{ text: formatCount(team.authors), sort: team.authors },
+				{ text: formatCount(team.commits), sort: team.commits },
+				{ text: formatCount(team.insertions), sort: team.insertions },
+				{ text: formatCount(team.deletions), sort: team.deletions },
+				{ text: formatSigned(team.net), sort: team.net },
+				{ text: formatShare(team.churnShare), sort: team.churnShare },
+				{ text: formatShare(team.slices.app), sort: team.slices.app },
+				{ text: formatShare(team.slices.tests), sort: team.slices.tests },
+				{ text: formatShare(team.slices.generated), sort: team.slices.generated },
+			],
+			search: team.name,
+			churnShare: team.churnShare,
+		})),
+		{ leftColumns: new Set([0]), filters: 'search', searchLabel: 'Team' }
+	)
 }
