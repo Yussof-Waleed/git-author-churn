@@ -1,7 +1,7 @@
 {
 	"name": "git-author-churn",
-	"version": "0.1.0",
-	"description": "Git author churn report for any repository: insertions, deletions, test vs application code, and concentration. HTML, Markdown, JSON, or text.",
+	"version": "0.1.1",
+	"description": "Author churn for any git repository: insertions, deletions, test share, and concentration. Not git blame.",
 	"keywords": [
 		"git",
 		"author",
@@ -11,12 +11,14 @@
 		"contributions",
 		"git-log",
 		"insertions",
-		"deletions"
+		"deletions",
+		"cli",
+		"bun"
 	],
 	"license": "MIT",
 	"type": "module",
 	"bin": {
-		"git-author-churn": "./author-churn-report.ts"
+		"git-author-churn": "author-churn-report.ts"
 	},
 	"files": ["author-churn-report.ts", "README.md", "LICENSE"],
 	"repository": {
